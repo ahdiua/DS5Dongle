@@ -8,6 +8,8 @@
 #include "config.h"
 #include "utils.h"
 #include "usb.h"
+#include "usb_mode.h"
+#include "button_remap.h"
 #include "wake.h"
 #include "audio.h"
 #include "pico/time.h"
@@ -22,26 +24,33 @@ bool usb_reconfiguring = false;
 
 uint8_t usb_keyboard_instance() { return usb_keyboard_only ? 0 : 1; }
 
-void usb_reconnect(bool keyboard_only) {
+static void reconnect_usb(bool keyboard_only, bool sleep_mode) {
+    // TinyUSB can still dispatch queued OUT callbacks after disconnect.
+    // Gate them before clearing any state owned by the previous identity.
+    usb_reconfiguring = true;
     wake_note_usb_reconnect();
     tud_disconnect();
     usb_keyboard_only = keyboard_only;
-    if (!keyboard_only) {
-        usb_sleep_mode = false;
-    }
-    usb_reconfiguring = true;
+    usb_sleep_mode = sleep_mode;
+    usb_gamepad_prepare_enumeration(keyboard_only);
+    native_input_reset();
+    button_remap_reset();
     extern bool spk_active;
     spk_active = false;
     set_mic_active(false);
+    audio_reset_session();
     watchdog_update();
     sleep_ms(300);
     watchdog_update();
     tud_connect();
 }
 
+void usb_reconnect(bool keyboard_only) {
+    reconnect_usb(keyboard_only, false);
+}
+
 void usb_reconnect_sleep() {
-    usb_sleep_mode = true;
-    usb_reconnect(true);
+    reconnect_usb(true, true);
 }
 
 uint8_t mute[2] = {}; // 0: SPEAKER(0x02) 1: MIC(0x05)
@@ -75,7 +84,6 @@ float volume[2] = {0.0f,48.0f}; // 0: SPEAKER(0x02) 1: MIC(0x05)
 //--------------------------------------------------------------------+
 
 static bool audio10_set_req_entity(tusb_control_request_t const *p_request, uint8_t *pBuff) {
-    uint8_t channelNum = TU_U16_LOW(p_request->wValue);
     uint8_t ctrlSel = TU_U16_HIGH(p_request->wValue);
     uint8_t entityID = TU_U16_HIGH(p_request->wIndex);
     uint8_t index = entityID == UAC1_ENTITY_SPK_FEATURE_UNIT ? 0 : 1;
@@ -143,7 +151,7 @@ static bool audio10_set_req_entity(tusb_control_request_t const *p_request, uint
                             update_state(state);
                         }
 
-                        TU_LOG2("    Set Volume: %d dB of entity: %u\r\n", volume[index], entityID);
+                        TU_LOG2("    Set Volume: %.2f dB of entity: %u\r\n", volume[index], entityID);
                         return true;
 
                     default:
@@ -161,7 +169,6 @@ static bool audio10_set_req_entity(tusb_control_request_t const *p_request, uint
 }
 
 static bool audio10_get_req_entity(uint8_t rhport, tusb_control_request_t const *p_request) {
-    uint8_t channelNum = TU_U16_LOW(p_request->wValue);
     uint8_t ctrlSel = TU_U16_HIGH(p_request->wValue);
     uint8_t entityID = TU_U16_HIGH(p_request->wIndex);
     uint8_t index = entityID == UAC1_ENTITY_SPK_FEATURE_UNIT ? 0 : 1;
@@ -242,6 +249,7 @@ static bool audio10_get_req_entity(uint8_t rhport, tusb_control_request_t const 
 
 // Invoked when audio class specific get request received for an entity
 bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p_request) {
+    if (usb_reconfiguring || usb_keyboard_only || usb_xinput_mode()) return false;
     (void) rhport;
 
     return audio10_get_req_entity(rhport, p_request);
@@ -249,6 +257,7 @@ bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p
 
 // Invoked when audio class specific set request received for an entity
 bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p_request, uint8_t *buf) {
+    if (usb_reconfiguring || usb_keyboard_only || usb_xinput_mode()) return false;
     (void) rhport;
 
     return audio10_set_req_entity(p_request, buf);

@@ -13,6 +13,9 @@
 //   ~1.5 s hold   -> clear all pairings         (bt_bootsel_hold_action)
 void button_check();
 
+// Remember the requested connection/battery state even during a mode flash.
+void button_set_status_led(bool on);
+
 // Temporary mode-confirmation LED pattern. Call after the normal Bluetooth
 // and battery LED tasks so the confirmation has priority while active.
 void button_feedback_tick();

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 
+#include "config.h"
 #include "tusb.h"
 
 namespace {
@@ -15,7 +16,7 @@ constexpr uint8_t STRID_SERIAL = 3;
 // Wired Xbox 360-compatible identity used only for the runtime XInput mode.
 // The interface descriptor below, rather than HID, is what binds Windows to
 // its built-in XUSB driver.
-tusb_desc_device_t const desc_device_xinput = {
+tusb_desc_device_t desc_device_xinput = {
     .bLength = sizeof(tusb_desc_device_t),
     .bDescriptorType = TUSB_DESC_DEVICE,
     .bcdUSB = 0x0200,
@@ -28,15 +29,17 @@ tusb_desc_device_t const desc_device_xinput = {
     .bcdDevice = 0x0572,
     .iManufacturer = STRID_MANUFACTURER,
     .iProduct = STRID_PRODUCT,
-    .iSerialNumber = STRID_SERIAL,
+    .iSerialNumber = 0,
     .bNumConfigurations = 0x01,
 };
 
 // Xbox 360 wired-controller interface. The 16-byte class-specific descriptor
 // and endpoint layout match the protocol consumed by Windows' XUSB driver.
+constexpr size_t XINPUT_CONFIG_LEN = 9 + 9 + 16 + 2 * 7;
+constexpr size_t XINPUT_IN_INTERVAL_OFFSET = 9 + 9 + 16 + 6;
 uint8_t descriptor_configuration_xinput[] = {
     0x09, TUSB_DESC_CONFIGURATION,
-    0x30, 0x00, // wTotalLength = 48
+    XINPUT_CONFIG_LEN, 0x00, // wTotalLength
     0x01,       // bNumInterfaces
     0x01,       // bConfigurationValue
     0x00,       // iConfiguration
@@ -67,8 +70,7 @@ uint8_t descriptor_configuration_xinput[] = {
     0x20, 0x00, // 32 bytes
     0x08,       // 8 ms
 };
-static_assert(sizeof(descriptor_configuration_xinput) == 48);
-constexpr size_t XINPUT_IN_INTERVAL_OFFSET = 40;
+static_assert(sizeof(descriptor_configuration_xinput) == XINPUT_CONFIG_LEN);
 
 uint16_t string_buffer[32];
 
@@ -85,6 +87,7 @@ uint16_t const *ascii_string_descriptor(const char *text) {
 } // namespace
 
 uint8_t const *xinput_device_descriptor() {
+    desc_device_xinput.iSerialNumber = get_config().enable_usb_sn ? STRID_SERIAL : 0;
     return reinterpret_cast<uint8_t const *>(&desc_device_xinput);
 }
 

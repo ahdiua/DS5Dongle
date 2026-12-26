@@ -15,10 +15,14 @@
 #include "hci.h"
 #include "l2cap.h"
 #include "pico/cyw43_arch.h"
+#include "button_functions.h"
 #include "utils.h"
 #include "bsp/board_api.h"
 #include "classic/sdp_server.h"
+#include "classic/sdp_client.h"
+#include "bluetooth_sdp.h"
 #include "config.h"
+#include "lightbar.h"
 #include "status_gpio.h"
 #include "fake_ds5.h"
 #include "wake.h"
@@ -44,12 +48,25 @@ using std::queue;
 
 static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size);
 
+// BTstack has no definition for HCI_Write_AFH_Channel_Assessment_Mode
+static const hci_cmd_t hci_write_afh_channel_assessment_mode = {0x0C49, "1"};
+#if !ENABLE_AFH_ASSESSMENT
+static btstack_timer_source_t afh_timer;
+#endif
+
 static void l2cap_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size);
 
 static btstack_packet_callback_registration_t hci_event_callback_registration, l2cap_event_callback_registration;
 static bd_addr_t current_device_addr;
 static bool device_found = false;
 static bool new_pair = false; // 只有新匹配的设备才用创建channel，自动重连走的是service
+static bool candidate_requires_sdp = false;
+static struct {
+    uint16_t vendor_id;
+    uint16_t product_id;
+    uint16_t vendor_id_source;
+    bool product_id_available;
+} sdp_device_id;
 bool bt_inquiring = false;
 
 // LED triple-flash confirmation state for clear-all action
@@ -121,10 +138,10 @@ bool bt_disconnect() {
         return false;
     }
 
-    // 0x13 = remote user terminated connection
-    printf("[HCI] Disconnect requested handle=0x%04X reason=0x13\n", acl_handle);
-    hci_send_cmd(&hci_disconnect, acl_handle, 0x13);
-    return true;
+    // Queue ACL disconnect through GAP so BTstack deduplicates concurrent
+    // requests and drops no-ops when the link is already tearing down.
+    printf("[HCI] Disconnect requested handle=0x%04X\n", acl_handle);
+    return gap_disconnect(acl_handle) == ERROR_CODE_SUCCESS;
 }
 
 bool bt_is_connected() {
@@ -353,13 +370,13 @@ void bt_bootsel_hold_action() {
 }
 
 void bt_inquiring_led() {
-    // BOOTSEL clear-confirmation triple-flash takes priority over inquiry blink
+    // BOOTSEL clear confirmation takes priority over inquiry blink.
     if (bt_clear_flash_toggles_remaining > 0) {
         uint32_t now = to_ms_since_boot(get_absolute_time());
         if (now - bt_clear_flash_last_toggle_ms >= 100) {
             bt_clear_flash_last_toggle_ms = now;
             bt_clear_flash_toggles_remaining--;
-            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, (bt_clear_flash_toggles_remaining % 2) == 1);
+            button_set_status_led((bt_clear_flash_toggles_remaining % 2) == 1);
         }
         return;
     }
@@ -370,7 +387,8 @@ void bt_inquiring_led() {
     static bool led_status = false;
     if (!bt_inquiring) {
         if (led_status) {
-            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
+            led_status = false;
+            button_set_status_led(false);
         }
         return;
     }
@@ -378,7 +396,7 @@ void bt_inquiring_led() {
     if (time_us_32() - last_time > 200 * 1000) {
         last_time = time_us_32();
         led_status = !led_status;
-        cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, led_status);
+        button_set_status_led(led_status);
     }
 }
 
@@ -390,6 +408,96 @@ static bool inquiry_name_is_dualsense(const uint8_t *name, uint8_t name_len) {
     const uint8_t prefix_len = sizeof(prefix) - 1;
     return name_len >= prefix_len && memcmp(name, prefix, prefix_len) == 0;
 }
+
+static bool inquiry_name_is_wireless_controller(const uint8_t *name, uint8_t name_len) {
+    static const char name_prefix[] = "Wireless Controller";
+    const uint8_t prefix_len = sizeof(name_prefix) - 1;
+    return name_len >= prefix_len && memcmp(name, name_prefix, prefix_len) == 0;
+}
+
+static bool class_of_device_is_peripheral(uint32_t cod) {
+    return (cod & 0x00001f00) == 0x00000500;
+}
+
+// Major class Peripheral + minor Gamepad (DualSense advertises CoD 0x002508).
+// Used to accept controllers in the multi-slot pairing mode (PS + action
+// button) whatever name they advertise; identity is then checked via SDP.
+static bool class_of_device_is_gamepad(uint32_t cod) {
+    return (cod & 0x00001ffc) == 0x00000508;
+}
+
+static void sdp_device_id_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size) {
+    (void) channel;
+    (void) size;
+
+    if (packet_type != HCI_EVENT_PACKET) return;
+
+    switch (hci_event_packet_get_type(packet)) {
+        case SDP_EVENT_QUERY_ATTRIBUTE_VALUE: {
+            const uint16_t attribute_id = sdp_event_query_attribute_byte_get_attribute_id(packet);
+            const uint16_t attribute_length = sdp_event_query_attribute_byte_get_attribute_length(packet);
+            const uint16_t data_offset = sdp_event_query_attribute_byte_get_data_offset(packet);
+            const uint8_t value = sdp_event_query_attribute_byte_get_data(packet);
+            if (attribute_length != 3 || data_offset >= 3) break;
+            if (data_offset == 0) {
+                if (value != 0x09) break;
+                if (attribute_id == 0x0201) {
+                    sdp_device_id.vendor_id = 0;
+                } else if (attribute_id == 0x0202) {
+                    sdp_device_id.product_id = 0;
+                    sdp_device_id.product_id_available = false;
+                } else if (attribute_id == 0x0205) {
+                    sdp_device_id.vendor_id_source = 0;
+                }
+                break;
+            }
+
+            const uint16_t part = data_offset == 1 ? static_cast<uint16_t>(value) << 8 : value;
+            if (attribute_id == 0x0201) {
+                sdp_device_id.vendor_id |= part;
+            } else if (attribute_id == 0x0202) {
+                sdp_device_id.product_id |= part;
+                if (data_offset == 2) sdp_device_id.product_id_available = true;
+            } else if (attribute_id == 0x0205) {
+                sdp_device_id.vendor_id_source |= part;
+            }
+            break;
+        }
+        case SDP_EVENT_QUERY_COMPLETE: {
+            const uint8_t status = sdp_event_query_complete_get_status(packet);
+            const bool is_dualsense =
+                status == ERROR_CODE_SUCCESS &&
+                sdp_device_id.product_id_available &&
+                sdp_device_id.vendor_id_source == DEVICE_ID_VENDOR_ID_SOURCE_USB &&
+                sdp_device_id.vendor_id == 0x054c &&
+                (sdp_device_id.product_id == 0x0ce6 ||   // DualSense
+                 sdp_device_id.product_id == 0x0df2);    // DualSense Edge
+            printf("[SDP] Device ID result status=0x%02X vendor=0x%04X product=0x%04X source=0x%04X\n",
+                   status, sdp_device_id.vendor_id, sdp_device_id.product_id, sdp_device_id.vendor_id_source);
+            candidate_requires_sdp = false;
+            if (acl_handle == HCI_CON_HANDLE_INVALID || !new_pair) break;
+            if (is_dualsense) {
+                printf("[SDP] DualSense identified, request authentication\n");
+                hci_send_cmd(&hci_authentication_requested, acl_handle);
+            } else {
+                printf("[SDP] Device ID did not match DualSense, disconnect\n");
+                hci_send_cmd(&hci_disconnect, acl_handle, 0x05);
+            }
+            break;
+        }
+    }
+}
+
+#if !ENABLE_AFH_ASSESSMENT
+// With AFH channel assessment on, the CYW43 leaves the link for ~25 ms every 4 s.
+static void afh_assessment_off(btstack_timer_source_t *ts) {
+    if (hci_send_cmd(&hci_write_afh_channel_assessment_mode, 0) == ERROR_CODE_SUCCESS) return;
+    // another HCI command is in flight
+    btstack_run_loop_set_timer_handler(ts, afh_assessment_off);
+    btstack_run_loop_set_timer(ts, 50);
+    btstack_run_loop_add_timer(ts);
+}
+#endif
 
 static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_t channel, uint8_t *packet,
                                                     uint16_t size) {
@@ -408,6 +516,10 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
                 bt_blacklist_load();
                 gap_inquiry_start(30);
                 bt_inquiring = true;
+#if !ENABLE_AFH_ASSESSMENT
+                btstack_run_loop_remove_timer(&afh_timer);
+                afh_assessment_off(&afh_timer);
+#endif
             }
             break;
         }
@@ -415,8 +527,8 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
         // every inquiry response and republishes it as GAP_EVENT_INQUIRY_RESULT
         // with the advertised device name attached (BTstack also still forwards
         // the raw HCI event, but only this event carries the name). Only a
-        // device whose name starts with "DualSense" is accepted; all other
-        // devices found during the inquiry are ignored.
+        // DualSense names are accepted directly. Generic controller names
+        // require a peripheral CoD and are verified through the SDP Device ID.
         case GAP_EVENT_INQUIRY_RESULT: {
             if (device_found) break; // already latched a target, keep first match
 
@@ -424,6 +536,7 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             gap_event_inquiry_result_get_bd_addr(packet, addr);
             const uint8_t name_len = gap_event_inquiry_result_get_name_len(packet);
             const uint8_t *name = gap_event_inquiry_result_get_name(packet);
+            const uint32_t cod = gap_event_inquiry_result_get_class_of_device(packet);
 
             // Without an EIR name the device cannot be identified, so skip it
             // rather than connecting to something that might not be a DS5.
@@ -438,11 +551,18 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             // Blacklisted MACs are NOT filtered here so the user can intentionally
             // re-pair them in PS+Share mode (dongle-initiated path). PS-only
             // (controller-initiated) is blocked at CONNECTION_REQUEST.
-            if (!inquiry_name_is_dualsense(name, name_len)) {
+            const bool is_dualsense_name = inquiry_name_is_dualsense(name, name_len);
+            const bool is_generic_controller =
+                (inquiry_name_is_wireless_controller(name, name_len) && class_of_device_is_peripheral(cod)) ||
+                (!is_dualsense_name && class_of_device_is_gamepad(cod));
+            if (!is_dualsense_name && !is_generic_controller) {
                 break;
             }
 
-            printf("[HCI] DualSense found: %s\n", bd_addr_to_str(addr));
+            candidate_requires_sdp = is_generic_controller;
+            printf("[HCI] %s candidate found: %s cod=0x%06x\n",
+                   is_generic_controller ? "Wireless Controller" : "DualSense",
+                   bd_addr_to_str(addr), (unsigned int) cod);
             bd_addr_copy(current_device_addr, addr);
             device_found = true;
             gap_inquiry_stop();
@@ -473,6 +593,7 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             if (opcode == HCI_OPCODE_HCI_CREATE_CONNECTION && status != ERROR_CODE_SUCCESS) {
                 device_found = false;
                 new_pair = false;
+                candidate_requires_sdp = false;
                 printf("[HCI] Create connection rejected\n");
                 // gap_inquiry_start(30);
             }
@@ -524,11 +645,24 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
                 bt_rssi = 0;
                 bd_addr_copy(current_device_addr, conn_addr);
                 printf("[HCI] ACL connected handle=0x%04X\n", handle);
-                printf("[HCI] Request authentication on handle=0x%04X\n", handle);
-                hci_send_cmd(&hci_authentication_requested, handle);
+                if (new_pair && candidate_requires_sdp) {
+                    sdp_device_id = {};
+                    printf("[SDP] Query Device ID for %s\n", bd_addr_to_str(conn_addr));
+                    const uint8_t status = sdp_client_query_uuid16(
+                        sdp_device_id_packet_handler, conn_addr, BLUETOOTH_SERVICE_CLASS_PNP_INFORMATION);
+                    if (status != ERROR_CODE_SUCCESS) {
+                        printf("[SDP] Query could not start status=0x%02X, disconnect\n", status);
+                        candidate_requires_sdp = false;
+                        hci_send_cmd(&hci_disconnect, handle, 0x05);
+                    }
+                } else {
+                    printf("[HCI] Request authentication on handle=0x%04X\n", handle);
+                    hci_send_cmd(&hci_authentication_requested, handle);
+                }
             } else {
                 device_found = false;
                 new_pair = false;
+                candidate_requires_sdp = false;
                 printf("[HCI] ACL connect failed status=0x%02X\n", status);
                 // gap_inquiry_start(30);
             }
@@ -650,20 +784,16 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             const uint8_t reason = hci_event_disconnection_complete_get_reason(packet);
             device_found = false;
             new_pair = false;
+            candidate_requires_sdp = false;
             acl_handle = HCI_CON_HANDLE_INVALID;
             bt_rssi = 0;
             hid_control_cid = 0;
             hid_interrupt_cid = 0;
             gpio_on_disconnect();
             wake_on_bt_disconnect();
-#if !ENABLE_SERIAL
-            if (get_config().enable_wake && !tud_suspended() && !host_sleep_in_progress()) {
-                usb_reconnect(true);
-            }
-#endif
             while (queue_try_remove(&send_fifo, NULL)) {
             }
-            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
+            button_set_status_led(false);
 #if ENABLE_BATT_LED
             battery_led_on_disconnect();
 #endif
@@ -717,7 +847,7 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
             if (packet[0] == 0xA3) {
                 const uint8_t report_id = packet[1];
                 feature_data[report_id].assign(packet + 2, packet + size);
-                feature_rx_epoch[report_id]++;
+                feature_rx_epoch[report_id] = feature_rx_epoch[report_id] + 1;
 #if ENABLE_VERBOSE
                 printf("[L2CAP] Stored Feature Report 0x%02X, len=%u\n", report_id, size - 2);
                 printf("[L2CAP] HID Control data len=%u\n", size);
@@ -779,9 +909,7 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
                     // blacklist (treated as user-explicit re-pair in PS+Share mode).
                     bt_blacklist_remove(current_device_addr);
 
-                    if (!get_config().disable_pico_led) {
-                        cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, true);
-                    }
+                    button_set_status_led(!get_config().disable_pico_led);
                     inactive_time = get_absolute_time();
 
                     printf("Init DualSense\n");
@@ -789,18 +917,14 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
                     init_feature();
                     SetStateData state = {
                         .AllowAudioControl = 1,
-                        .AllowLedColor = 1,
                         .MicSelect = get_config().mic_select,
                         .NoiseCancelEnable = 1,
                         .AllowLightBrightnessChange = 1,
                         .AllowColorLightFadeAnimation = 1,
                         .LightFadeAnimation = LightFadeAnimation::FadeOut,
                         .LightBrightness = LightBrightness::Bright,
-                        // RGB LED: R, G, B (Nijika Color!)✨
-                        .LedRed = 0xff,
-                        .LedGreen = 0xd7,
-                        .LedBlue = 0x00,
                     };
+                    apply_lightbar_color(state, get_config().lightbar);
                     update_state(state);
 
                     // Re-arm controller mic streaming for the new link. The 0x32
@@ -847,18 +971,17 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
 
         case L2CAP_EVENT_CHANNEL_CLOSED: {
             const uint16_t local_cid = l2cap_event_channel_closed_get_local_cid(packet);
-            if (local_cid == hid_control_cid) {
+            if (local_cid != 0 && local_cid == hid_control_cid) {
                 hid_control_cid = 0;
                 printf("[L2CAP] HID Control closed cid=0x%04X\n", local_cid);
-            } else if (local_cid == hid_interrupt_cid) {
+            } else if (local_cid != 0 && local_cid == hid_interrupt_cid) {
                 hid_interrupt_cid = 0;
                 printf("[L2CAP] HID Interrupt closed cid=0x%04X\n", local_cid);
             } else {
                 printf("[L2CAP] Channel closed cid=0x%04X\n", local_cid);
+                break;
             }
-            if (hid_control_cid == 0 && hid_interrupt_cid == 0) {
-                bt_disconnect();
-            }
+            bt_disconnect();
             break;
         }
 
@@ -900,8 +1023,8 @@ static bool control_send_wait(const uint8_t *data, uint16_t len, uint16_t timeou
     return false;
 }
 
-void __not_in_flash_func(bt_write)(const uint8_t *data, const uint16_t len) {
-    if (hid_interrupt_cid == 0) return;
+bool __not_in_flash_func(bt_write)(const uint8_t *data, const uint16_t len) {
+    if (hid_interrupt_cid == 0) return false;
     static send_element packet{};
     packet.len = len + 1;
     packet.data[0] = 0xA2;
@@ -910,11 +1033,12 @@ void __not_in_flash_func(bt_write)(const uint8_t *data, const uint16_t len) {
 
     if (!queue_try_add(&send_fifo, &packet)) {
         printf("[L2CAP bt_write] Error: Failed to add packet to send FIFO\n");
-        return;
+        return false;
     }
     if (queue_get_level(&send_fifo) == 1) {
         l2cap_request_can_send_now_event(hid_interrupt_cid);
     }
+    return true;
 }
 
 void bt_discard_pending_output() {
@@ -1023,12 +1147,12 @@ void init_feature() {
     get_feature_data(0x05, 41);
 }
 
-void update_state(const SetStateData &state) {
+bool update_state(const SetStateData &state) {
     uint8_t pkt[142]{};
     pkt[0] = 0x32;
     pkt[1] = 0x10;
     pkt[2] = 0x90;
     pkt[3] = 0x3f;
     memcpy(pkt + 4, &state, sizeof(SetStateData));
-    bt_write(pkt, sizeof(pkt));
+    return bt_write(pkt, sizeof(pkt));
 }

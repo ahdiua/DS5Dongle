@@ -30,6 +30,7 @@ Examples:
   python config_tool.py shortcut 4=Home:F13
   python config_tool.py shortcut 5=Home*2:F14
   python config_tool.py shortcut 2=L3+R3:VolumeUp
+  python config_tool.py shortcut 7=Home+LeftStickUp:VolumeUp
   python config_tool.py shortcut 3=Create+Options:bt_disconnect
   python config_tool.py shortcut 6=Create+Options*2:bt_disconnect
   python config_tool.py shortcut 9=Mute*2:Play
@@ -218,6 +219,34 @@ BUTTON_NAME_TO_ID.update({
     "off": BUTTON_NAME_TO_ID["disable"],
 })
 
+# Shortcut-only virtual triggers (src/button_shortcut.h ShortcutStickTrigger):
+# analog stick directions, above the remap range so remaps never see them.
+STICK_TRIGGER_FIRST = 28
+STICK_TRIGGER_NAMES = (
+    "LeftStickUp", "LeftStickDown", "LeftStickLeft", "LeftStickRight",
+    "RightStickUp", "RightStickDown", "RightStickLeft", "RightStickRight",
+)
+STICK_TRIGGER_LAST = STICK_TRIGGER_FIRST + len(STICK_TRIGGER_NAMES) - 1
+STICK_NAME_TO_ID = {
+    normalize_button_name(name): STICK_TRIGGER_FIRST + index
+    for index, name in enumerate(STICK_TRIGGER_NAMES)
+}
+for _prefix, _stick in (("ls", "leftstick"), ("rs", "rightstick")):
+    for _direction in ("up", "down", "left", "right"):
+        STICK_NAME_TO_ID[_prefix + _direction] = STICK_NAME_TO_ID[_stick + _direction]
+
+
+def shortcut_trigger_valid(trigger):
+    return trigger < BUTTON_SOURCE_COUNT or STICK_TRIGGER_FIRST <= trigger <= STICK_TRIGGER_LAST
+
+
+def opposite_stick_directions(a, b):
+    if not (STICK_TRIGGER_FIRST <= a <= STICK_TRIGGER_LAST and
+            STICK_TRIGGER_FIRST <= b <= STICK_TRIGGER_LAST):
+        return False
+    return ((a - STICK_TRIGGER_FIRST) ^ (b - STICK_TRIGGER_FIRST)) == 1
+
+
 # These are CLI-only conveniences, not ButtonId enum members. Clearing a remap
 # now writes the source button's own ID (an identity mapping) to the table.
 CLEAR_REMAP_NAMES = {"nomap", "none", "default", "self"}
@@ -237,7 +266,7 @@ FIELDS = [
     ("speaker_gain",       "u8",    lambda v: 0 <= v <= 7,       "[0, 7]"),
     ("inactive_time",      "u8",    lambda v: 0 <= v <= 60,      "[0, 60] minutes (0 disable)"),
     ("disable_pico_led",   "u8",    lambda v: v in (0, 1),       "0/1"),
-    ("polling_rate_mode",  "u8",    lambda v: v in (0, 1, 2),    "0:250Hz 1:500Hz 2:real-time"),
+    ("polling_rate_mode",  "u8",    lambda v: v in (0, 1, 2, 3), "0:250Hz 1:500Hz 2:1000Hz 3:real-time"),
     ("audio_buffer_length","u8",    lambda v: 16 <= v <= 128,    "[16, 128]"),
     ("controller_mode",    "u8",    lambda v: v in (0, 1, 2),    "0:DS5 1:DSE 2:Auto"),
     ("enable_usb_sn",      "u8",    lambda v: v in (0, 1),       "0/1 (USB serial number)"),
@@ -252,10 +281,31 @@ FIELDS = [
     ("packet_mode",        "u8",    lambda v: v in (0, 1),       "0:double packet 1:single packet"),
     ("disconnect_on_dock", "u8",    lambda v: v in (0, 1),       "0/1 (drop the BT link while the controller sits on a charger/dock)"),
     ("sleep_on_dock",      "u8",    lambda v: v in (0, 1),       "0/1 (suspend host PC when the controller sits on a dock)"),
+    ("touchpad_mouse",     "u8",    lambda v: v in (0, 1, 2),    "0:off 1:mouse + gamepad 2:mouse only (reconnect USB after changing)"),
+    ("touchpad_mouse_speed","u8",   lambda v: 0 <= v <= 20,      "[1, 20] cursor speed, 10 = default (0 resets to default)"),
+    ("touchpad_mouse_scroll_speed","u8", lambda v: 0 <= v <= 20, "[1, 20] two-finger scroll speed, 10 = default (0 resets to default)"),
+    ("touchpad_mouse_scroll_invert","u8", lambda v: v in (0, 1), "0:natural scrolling 1:traditional"),
+    ("touchpad_mouse_tap_disable","u8", lambda v: v in (0, 1),   "0:tap to click 1:click only"),
+    ("touchpad_mouse_accel","u8",   lambda v: 0 <= v <= 10,      "[0, 10] pointer acceleration, 0 off, 3 default"),
+    ("lightbar_red",       "u8",    lambda v: 0 <= v <= 255,     "[0, 255] light bar red"),
+    ("lightbar_green",     "u8",    lambda v: 0 <= v <= 255,     "[0, 255] light bar green"),
+    ("lightbar_blue",      "u8",    lambda v: 0 <= v <= 255,     "[0, 255] light bar blue"),
+    ("reset_light_on_exit","u8",    lambda v: v in (0, 1),       "0/1 (restore light bar color on ResetLight)"),
+    ("lock_light",         "u8",    lambda v: v in (0, 1),       "0/1 (ignore host light bar color changes)"),
+    ("player_light_battery","u8",   lambda v: v in (0, 1),       "0:game controls player lights 1:show battery level"),
+    ("touchpad_mouse_toggle_button","u8",
+     lambda v: 0 <= v < BUTTON_COUNT and v != BUTTON_NAME_TO_ID["pad"],
+     "ButtonId held with touchpad click to toggle mouse (20=PS/Home default, 27=Disable; 21=Pad disallowed)"),
 ]
 FIELD_NAMES = [f[0] for f in FIELDS]
 # Little-endian, no padding -- matches __attribute__((packed)) Config_body.
-STRUCT_FMT = "<" + "".join(KIND_TO_CODE[f[1]] for f in FIELDS)
+PRESENCE_DEFAULTS = {
+    "lock_light": dict(lightbar_red=255, lightbar_green=215, lightbar_blue=0, reset_light_on_exit=0, lock_light=0),
+    "player_light_battery": dict(player_light_battery=0),
+    "touchpad_mouse_toggle_button": dict(touchpad_mouse_toggle_button=BUTTON_NAME_TO_ID["home"]),
+}
+STRUCT_FMT = "<" + "".join(KIND_TO_CODE[kind] + ("B" if name in PRESENCE_DEFAULTS else "")
+                          for name, kind, *_ in FIELDS)
 BODY_SIZE = struct.calcsize(STRUCT_FMT)
 if BODY_SIZE > SET_DATA_LEN - 1:
     raise RuntimeError(
@@ -269,6 +319,8 @@ def unpack_config(body):
     cfg = {}
     for name, kind, _validator, _helptext in FIELDS:
         cfg[name] = next(unpacked)
+        if name in PRESENCE_DEFAULTS and next(unpacked) != 1:
+            cfg.update(PRESENCE_DEFAULTS[name])
     return cfg
 
 
@@ -279,6 +331,8 @@ def pack_config(cfg):
         if not validator(value):
             raise ValueError(f"Invalid value for {name}: {value!r}")
         values.append(value)
+        if name in PRESENCE_DEFAULTS:
+            values.append(1)
     return struct.pack(STRUCT_FMT, *values)
 
 
@@ -428,6 +482,8 @@ def save_button_sector(dev, save):
 def fmt_value(name, value):
     if name == "haptics_gain":
         return f"{value:.3f}"
+    if name == "touchpad_mouse_toggle_button":
+        return f"{value} ({button_name(value)})"
     return str(value)
 
 
@@ -451,7 +507,14 @@ def parse_assignment(token):
     try:
         value = float(raw) if kind == "float" else int(raw, 0)
     except ValueError:
-        sys.exit(f"Bad value '{raw}' for {name}.")
+        if name == "touchpad_mouse_toggle_button":
+            key = normalize_button_name(raw)
+            if key in BUTTON_NAME_TO_ID:
+                value = BUTTON_NAME_TO_ID[key]
+            else:
+                sys.exit(f"Bad value '{raw}' for {name}.")
+        else:
+            sys.exit(f"Bad value '{raw}' for {name}.")
     if not validator(value):
         helptext = dict((f[0], f[3]) for f in FIELDS)[name]
         sys.exit(f"Value {raw} out of range for {name} (expected {helptext}).")
@@ -507,10 +570,14 @@ def cmd_set(args):
             print(f"  note: {name} was clamped by firmware to {fmt_value(name, got)}")
 
 
-def parse_button(raw, *, source):
+def parse_button(raw, *, source, shortcut=False):
     key = normalize_button_name(raw)
+    if shortcut and key in STICK_NAME_TO_ID:
+        return STICK_NAME_TO_ID[key]
     if key not in BUTTON_NAME_TO_ID:
         valid_names = BUTTON_NAMES[:-1] if source else BUTTON_NAMES + ("NoMap",)
+        if shortcut:
+            valid_names = valid_names + STICK_TRIGGER_NAMES
         valid = ", ".join(valid_names)
         sys.exit(f"Unknown button '{raw}'. Valid buttons: {valid}.")
     button_id = BUTTON_NAME_TO_ID[key]
@@ -520,7 +587,11 @@ def parse_button(raw, *, source):
 
 
 def button_name(button_id):
-    return BUTTON_NAMES[button_id] if 0 <= button_id < BUTTON_COUNT else f"Invalid({button_id})"
+    if 0 <= button_id < BUTTON_COUNT:
+        return BUTTON_NAMES[button_id]
+    if STICK_TRIGGER_FIRST <= button_id <= STICK_TRIGGER_LAST:
+        return STICK_TRIGGER_NAMES[button_id - STICK_TRIGGER_FIRST]
+    return f"Invalid({button_id})"
 
 
 def parse_remap_assignment(token):
@@ -630,13 +701,13 @@ def format_keyboard_chord(modifiers, keys):
 def shortcut_slot_valid(shortcut):
     """Mirror of shortcut_slot_valid() in src/button_shortcut.cpp."""
     trigger_a, trigger_b, action, payload, flags = shortcut
-    if trigger_a >= BUTTON_SOURCE_COUNT:
+    if not shortcut_trigger_valid(trigger_a):
         return False
     if flags & ~SHORTCUT_FLAG_MASK:
         return False
     if flags & SHORTCUT_FLAG_MODIFIER_HOLD and (
         flags != SHORTCUT_FLAG_MODIFIER_HOLD or action != SHORTCUT_ACTION_KEYBOARD
-        or trigger_b >= BUTTON_SOURCE_COUNT or payload[0] == 0 or payload[1] < 0x04
+        or not shortcut_trigger_valid(trigger_b) or payload[0] == 0 or payload[1] < 0x04
     ):
         return False
     if flags & SHORTCUT_FLAG_HOLD and (
@@ -648,9 +719,11 @@ def shortcut_slot_valid(shortcut):
         if flags & SHORTCUT_FLAG_DOUBLE_TAP:
             return False
     else:
-        if trigger_b >= BUTTON_SOURCE_COUNT or trigger_a == trigger_b:
+        if not shortcut_trigger_valid(trigger_b) or trigger_a == trigger_b:
             return False
         if trigger_a <= DPAD_MAX and trigger_b <= DPAD_MAX:
+            return False
+        if opposite_stick_directions(trigger_a, trigger_b):
             return False
     if action == SHORTCUT_ACTION_KEYBOARD:
         return payload[1] <= KEY_USAGE_MAX and (payload[0] != 0 or payload[1] != 0)
@@ -739,7 +812,7 @@ def parse_shortcut_assignment(token):
             if taps_raw not in ("1", "2"):
                 sys.exit("A tap trigger supports '*1' (single) or '*2' (double) only.")
             taps = int(taps_raw)
-        trigger_ids = [parse_button(name.strip(), source=True),
+        trigger_ids = [parse_button(name.strip(), source=True, shortcut=True),
                        TRIGGER_TAP if taps == 1 else TRIGGER_DOUBLE_TAP]
     elif len(triggers) == 2:
         # A trailing "*2" on the second button asks for a double-tapped chord.
@@ -752,12 +825,14 @@ def parse_shortcut_assignment(token):
             if taps_raw.strip() == "2":
                 flags |= SHORTCUT_FLAG_DOUBLE_TAP
             triggers[1] = name.strip()
-        trigger_ids = [parse_button(part, source=True) for part in triggers]
+        trigger_ids = [parse_button(part, source=True, shortcut=True) for part in triggers]
         if trigger_ids[0] == trigger_ids[1]:
             sys.exit("The two controller buttons in a shortcut must be different.")
         if trigger_ids[0] <= DPAD_MAX and trigger_ids[1] <= DPAD_MAX:
             sys.exit("A shortcut cannot use two DPad directions: the DPad reports a single "
                      "direction at a time, so the chord could never fire.")
+        if opposite_stick_directions(*trigger_ids):
+            sys.exit("A shortcut cannot use opposite directions of the same stick.")
     else:
         sys.exit("A shortcut needs one button (tap trigger) or two buttons (chord).")
 

@@ -22,6 +22,7 @@
 #include "usb_in_pacer.h"
 #include "tusb.h"
 #include "button_shortcut.h"
+#include "touchpad_mouse.h"
 #include "hardware/clocks.h"
 #include "hardware/vreg.h"
 #include "hardware/watchdog.h"
@@ -30,6 +31,8 @@
 #include "pico/stdio_usb.h"
 #endif
 #include "config.h"
+#include "lightbar.h"
+#include "player_lights.h"
 #include "cmd.h"
 #include "status_gpio.h"
 #include "pico/time.h"
@@ -41,24 +44,38 @@ uint8_t reportSeqCounter = 0;
 uint8_t packetCounter = 0;
 bool spk_active = false;
 
-USBGetStateData interrupt_in_data{};
+USBGetStateData interrupt_in_data{
+    .LeftStickX = 128,
+    .LeftStickY = 128,
+    .RightStickX = 128,
+    .RightStickY = 128,
+    .DPad = None,
+    .Touch = {.Finger = {{.NotTouching = 1}, {.NotTouching = 1}}},
+};
 
 // Fresh Bluetooth input not yet armed on the gamepad IN endpoint.
 bool report_dirty = false;
+static PlayerLights player_lights;
 
 // Real-time (mode 3) arms fresh input the moment it arrives. The fixed rates
 // arm just before the predicted host poll with the newest state, re-sending
 // the last one if nothing new arrived so the report rate stays constant.
 static UsbInPacer native_in_pacer;
 
+void native_input_reset() {
+    report_dirty = false;
+    player_lights = {};
+    native_in_pacer.reset();
+}
+
 static void __not_in_flash_func(native_input_service)() {
-    if (usb_keyboard_only || usb_reconfiguring || !tud_ready()) {
+    if (usb_xinput_mode() || usb_keyboard_only || usb_reconfiguring || !tud_ready()) {
         native_in_pacer.reset();
         return;
     }
     if (!tud_hid_ready()) return;
 
-    const bool real_time = get_config().polling_rate_mode == 3;
+    const bool real_time = active_polling_mode() == 3;
     native_in_pacer.configure(real_time ? UsbInPacer::Policy::Immediate
                                         : UsbInPacer::Policy::JustInTime,
                               polling_interval() * 1000u, !real_time);
@@ -66,7 +83,8 @@ static void __not_in_flash_func(native_input_service)() {
     if (!native_in_pacer.want_arm(now, report_dirty)) return;
 
     USBGetStateData report = interrupt_in_data;
-    button_remap_apply(report);
+    touchpad_mouse_filter_report(report);
+    button_remap_apply(report, to_ms_since_boot(get_absolute_time()));
     if (!tud_hid_report(0x01, &report, sizeof(report))) {
         // report_dirty stays set; retried on the next service call.
         printf("[USBHID] tud_hid_report error\n");
@@ -85,7 +103,7 @@ void __not_in_flash_func(tud_hid_report_complete_cb)(uint8_t instance, uint8_t c
     (void) len;
     // The gamepad is instance 0 of the full composite device; keyboard-only
     // mode reuses instance 0 for the wake keyboard.
-    if (usb_keyboard_only || instance != 0) return;
+    if (usb_xinput_mode() || usb_keyboard_only || usb_reconfiguring || instance != 0) return;
     native_in_pacer.on_complete(time_us_64());
     native_input_service();
 }
@@ -133,6 +151,10 @@ void __not_in_flash_func(on_bt_data)(CHANNEL_TYPE channel, uint8_t *data, uint16
         if (len < 3 + sizeof(interrupt_in_data)) {
             return;
         }
+        // Prioritize the gamepad endpoint over mute-light writes, dock checks
+        // and battery bookkeeping. Keep processing those for the next mode.
+        const bool xinput = usb_xinput_mode();
+        if (xinput) xinput_on_dualsense_report(data + 3, len - 3);
         if ((data[56] & 1) != interrupt_in_data.PluggedHeadphones) {
             set_headset(data[56] & 1);
         }
@@ -173,7 +195,7 @@ void __not_in_flash_func(on_bt_data)(CHANNEL_TYPE channel, uint8_t *data, uint16
                 dock_latched = true;
                 printf("[BT] Dock confirmed (status1=0x%02X)\n", data[56]);
                 // System Control uses the native HID interfaces, absent in XInput mode.
-                if (get_config().sleep_on_dock && !usb_xinput_mode()) {
+                if (get_config().sleep_on_dock && !xinput) {
                     printf("[Dock] Triggering host sleep\n");
                     trigger_host_sleep();
                 }
@@ -184,28 +206,23 @@ void __not_in_flash_func(on_bt_data)(CHANNEL_TYPE channel, uint8_t *data, uint16
             }
         }
 
-        // Wake-on-PS must observe every BT input report regardless of polling
-        // mode: the wake feature has its own state to maintain (button-byte
-        // diff for edge detection) and short-circuiting it on non-2 polling
-        // modes silently breaks wake while the host is suspended.
-        wake_on_bt_input(data + 3, len - 3);
+        // Only the native USB identity advertises remote wake. Its edge
+        // detector must observe every sample, even while USB is suspended.
+        if (!xinput) wake_on_bt_input(data + 3, len - 3);
         memcpy(&interrupt_in_data, data + 3, sizeof(interrupt_in_data));
-        if (!usb_xinput_mode() && !usb_keyboard_only && !usb_reconfiguring) {
+#if ENABLE_BATT_LED
+        if (bt_is_connected()) battery_led_note_report();
+#endif
+        if (xinput) return;
+        if (!bt_is_connected()) {
+            player_lights = {};
+            button_remap_reset();
+        } else if (!usb_keyboard_only && !usb_reconfiguring) {
+            player_lights.update(interrupt_in_data, get_config().player_light_battery, update_state);
             button_shortcut_tick(interrupt_in_data);
+            touchpad_mouse_tick(interrupt_in_data);
         }
-
-        if (usb_xinput_mode()) {
-            xinput_on_dualsense_report(data + 3, len - 3);
-#if ENABLE_BATT_LED
-            battery_led_note_report();
-#endif
-            return;
-        }
-
         report_dirty = true;
-#if ENABLE_BATT_LED
-        battery_led_note_report();
-#endif
         // Arm right away if the pacer allows it, instead of waiting for the
         // rest of this main-loop pass (audio etc.) to reach interrupt_loop().
         native_input_service();
@@ -258,6 +275,7 @@ uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t
 }
 
 bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *p_request) {
+    if (usb_xinput_mode() || usb_keyboard_only || usb_reconfiguring) return false;
     (void) rhport;
     uint8_t const itf = tu_u16_low(p_request->wIndex); // wInterface
     uint8_t const alt = tu_u16_low(p_request->wValue); // bAlternateSetting
@@ -293,6 +311,8 @@ static void forward_output_report(uint8_t const *data, uint16_t len) {
     memcpy(&state, data, n);
 
     const auto &config = get_config();
+    filter_host_lightbar(state, config.lightbar);
+    player_lights.filter_host(state, config.player_light_battery);
     if (config.trigger_reduce > 0) {
         state.AllowMotorPowerLevel = 1;
         state.TriggerMotorPowerReduction = config.trigger_reduce;
@@ -331,6 +351,8 @@ static void forward_output_report(uint8_t const *data, uint16_t len) {
 // received data on OUT endpoint ( Report ID = 0, Type = 0 )
 void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t const *buffer,
                            uint16_t bufsize) {
+    // A completed OUT can still be queued when BOOTSEL drops the USB pull-up.
+    if (usb_xinput_mode() || usb_keyboard_only || usb_reconfiguring || !tud_ready()) return;
 #ifdef ENABLE_WAKE_HID
     if (itf == usb_keyboard_instance()) {
         // Drop keyboard SET_REPORT (host LED state).
@@ -474,7 +496,10 @@ int main() {
         cyw43_arch_poll();
         tud_task();
         wake_task();
-        if (!usb_xinput_mode()) button_shortcut_task();
+        if (!usb_xinput_mode()) {
+            button_shortcut_task();
+            touchpad_mouse_task();
+        }
         audio_loop();
 #if ENABLE_DEBUG
         debug_log_core1_stack_usage();

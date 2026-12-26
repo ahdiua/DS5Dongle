@@ -71,6 +71,7 @@ else()
     set(ENABLE_DEBUG_VALUE 0)
 endif ()
 option(ENABLE_BATT_LED "Blink Pico LED when DualSense battery is low (<=10%)" ON)
+option(ENABLE_AFH_ASSESSMENT "Keep CYW43 channel assessment enabled for interference testing" OFF)
 if (ENABLE_BATT_LED)
         set(ENABLE_BATT_LED_VALUE 1)
 else ()
@@ -82,6 +83,18 @@ if (DISABLE_SPEAKER_PROC)
 else ()
         set(DISABLE_SPEAKER_PROC_VALUE 0)
 endif ()
+
+set(VERSION "dev" CACHE STRING "Program version string")
+# The reboot-to-BOOTSEL host command is a local-development affordance. Only
+# builds using the default VERSION="dev" keep it; every explicit VERSION
+# (GitHub Actions SHA builds and release tags) leaves it out.
+if (VERSION STREQUAL "dev")
+        set(ENABLE_REBOOT_BOOTSEL_VALUE 1)
+else ()
+        set(ENABLE_REBOOT_BOOTSEL_VALUE 0)
+endif ()
+message(STATUS "DS5Dongle reboot-to-BOOTSEL host command: ${ENABLE_REBOOT_BOOTSEL_VALUE} (VERSION=${VERSION})")
+
 option(PICO_W_BUILD "Build for Rasberry Pi Pico W, audio is missing" OFF)
 if (PICO_W_BUILD)
         set(CYW43_PIO_CLOCK_DIV_VALUE 3)
@@ -304,12 +317,14 @@ target_compile_definitions(ds5-bridge PRIVATE
         PICO_FLASH_ASSUME_CORE1_SAFE=0
         WDL_RESAMPLE_TYPE=float
         ENABLE_DEBUG=${ENABLE_DEBUG_VALUE}
+        ENABLE_REBOOT_BOOTSEL=${ENABLE_REBOOT_BOOTSEL_VALUE}
         CYW43_PIO_CLOCK_DIV_INT=${CYW43_PIO_CLOCK_DIV_VALUE}
         PICO_STDIO_USB_USE_DEFAULT_DESCRIPTORS=0
         PICO_STDIO_USB_ENABLE_RESET_VIA_BAUD_RATE=0
         PICO_STDIO_USB_ENABLE_RESET_VIA_VENDOR_INTERFACE=0
         ENABLE_VERBOSE=${ENABLE_VERBOSE_VALUE}
         ENABLE_BATT_LED=${ENABLE_BATT_LED_VALUE}
+        ENABLE_AFH_ASSESSMENT=$<BOOL:${ENABLE_AFH_ASSESSMENT}>
         SYS_CLOCK_KHZ=${SYS_CLOCK_KHZ_VALUE}
         DISABLE_SPEAKER_PROC=${DISABLE_SPEAKER_PROC_VALUE}
 )
@@ -323,6 +338,7 @@ target_compile_definitions(ds5-bridge PRIVATE ENABLE_WAKE_HID)
 target_sources(ds5-bridge PRIVATE
         src/wake.cpp
         src/button_shortcut.cpp
+        src/touchpad_mouse.cpp
 )
 
 option(WAKE_DEBUG "Print wake-FSM transitions to UART (developer use)" OFF)
@@ -332,13 +348,20 @@ if(WAKE_DEBUG)
     )
 endif()
 
-set(VERSION "dev" CACHE STRING "Program version string")
-
 pico_set_program_name(ds5-bridge "ds5-bridge")
 pico_set_program_version(ds5-bridge "${VERSION}")
 
-# Modify the below lines to enable/disable output over UART/USB
-pico_enable_stdio_uart(ds5-bridge 1)
+# printf to the UART blocks until the line has left at 115200 baud (~8 ms for a
+# typical log line), and it is called from the main loop that forwards input
+# reports. So the UART is off unless asked for; ENABLE_SERIAL (USB CDC) is the
+# log for normal debugging.
+option(ENABLE_UART "Enable UART printf output (stalls input forwarding while a line is sent)" OFF)
+if(ENABLE_UART OR WAKE_DEBUG)
+    set(ENABLE_UART_VALUE 1)
+else()
+    set(ENABLE_UART_VALUE 0)
+endif()
+pico_enable_stdio_uart(ds5-bridge ${ENABLE_UART_VALUE})
 pico_enable_stdio_usb(ds5-bridge ${ENABLE_SERIAL_VALUE})
 
 # Add the standard include files to the build

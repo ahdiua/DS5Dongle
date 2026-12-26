@@ -8,7 +8,7 @@
 
 #include "config.h"
 #include "utils.h"
-#include "pico/cyw43_arch.h"
+#include "button_functions.h"
 #include "pico/time.h"
 
 extern USBGetStateData interrupt_in_data;
@@ -46,7 +46,7 @@ void battery_led_on_disconnect(void) {
     led_state = false;
     last_report_us = 0;
     last_toggle_us = 0;
-    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
+    button_set_status_led(false);
 }
 
 void battery_led_tick(void) {
@@ -58,7 +58,7 @@ void battery_led_tick(void) {
         if (blinking) {
             blinking = false;
             led_state = false;
-            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
+            button_set_status_led(false);
         }
         return;
     }
@@ -73,18 +73,18 @@ void battery_led_tick(void) {
             blinking = true;
             led_state = true;
             last_toggle_us = now;
-            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, true);
+            button_set_status_led(true);
             return;
         }
         if ((now - last_toggle_us) >= BLINK_PERIOD_US) {
             led_state = !led_state;
             last_toggle_us = now;
-            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, led_state);
+            button_set_status_led(led_state);
         }
     } else if (blinking) {
         blinking = false;
         // Battery recovered or now charging — restore steady-state LED per the user
         // preference flag (LED off when disabled, otherwise the bt.cpp connected = on state).
-        cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, !get_config().disable_pico_led);
+        button_set_status_led(!get_config().disable_pico_led);
     }
 }

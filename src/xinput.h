@@ -9,7 +9,7 @@
 // Bluetooth 0x31 header) into the Xbox 360 report mapper.
 void xinput_on_dualsense_report(const uint8_t *data, uint16_t len);
 
-// Initialize synchronization for the mapped input report.
+// Initialize the mapper. Call the mapper, task and USB callbacks on core 0.
 void xinput_init();
 
 // Main-loop hook: drives just-in-time deadlines and retries. Fresh input is
@@ -19,7 +19,8 @@ void xinput_task();
 // Input-report pacing counters, for debug logging.
 UsbInPacer::Stats xinput_pacer_stats();
 
-// Clear host-visible input state after a controller or mode disconnect.
+// Forget input, pending button edges and deferred output on disconnect or
+// before changing USB identity.
 void xinput_reset_input();
 
 // Clear effects that cannot be represented after changing USB identity.

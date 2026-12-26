@@ -27,7 +27,7 @@ bool bt_disconnect();
 bool bt_is_connected();
 void bt_set_scan_idle();
 void bt_set_scan_active();
-void bt_write(const uint8_t *data, uint16_t len);
+bool bt_write(const uint8_t *data, uint16_t len);
 
 // Drop queued interrupt-channel output that belongs to the old USB identity.
 // An already active L2CAP transfer cannot be cancelled, but subsequent state
@@ -50,6 +50,6 @@ void bt_inquiring_led();
 void bt_bootsel_click_action();
 void bt_bootsel_hold_action();
 void bt_blacklist_persist_if_dirty();
-void update_state(const SetStateData& state);
+bool update_state(const SetStateData& state);
 
 #endif //DS5_BRIDGE_BT_H

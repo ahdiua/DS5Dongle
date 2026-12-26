@@ -8,6 +8,8 @@
 #include <cstdint>
 
 void audio_init();
+// Core 0, during USB re-enumeration. No audio crosses a USB identity change.
+void audio_reset_session();
 void audio_loop();
 void core1_entry();
 void set_headset(bool state);

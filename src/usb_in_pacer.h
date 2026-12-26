@@ -42,7 +42,8 @@ public:
     static constexpr uint32_t kMarginStepUpUs = 50;
     static constexpr uint32_t kMarginStepDownUs = 10;
     static constexpr uint32_t kHitsPerStepDown = 2000;
-    static constexpr uint32_t kLeakUs = 1;
+    // One microsecond per 2 ms of elapsed poll time (500 ppm).
+    static constexpr uint32_t kDriftStepUs = 2000;
     static constexpr uint32_t kPhaseStaleUs = 100000;
 
     // Apply the current polling mode. Changing any parameter forgets the phase.
@@ -53,7 +54,8 @@ public:
     // Forget the poll phase, e.g. after a bus reset, suspend or reconfiguration.
     void reset();
 
-    // Call only while the endpoint is idle. fresh = new data since the last arm.
+    // Call only while the endpoint is idle. Retain fresh data across failed
+    // submissions: the original deadline remains due until a successful arm.
     bool want_arm(uint64_t now_us, bool fresh);
 
     // Call after the transfer was successfully armed.
@@ -79,9 +81,8 @@ private:
     bool pending_ = false;
     uint64_t pending_since_us_ = 0; // when data first waited for an idle endpoint
 
-    bool armed_ = false;
+    uint64_t target_poll_us_ = 0;  // fixed from first pending input to completion
     bool scheduled_ = false;
-    uint64_t armed_for_us_ = 0; // predicted poll the armed transfer targets
 
     uint32_t margin_us_ = kInitialMarginUs;
     uint32_t hits_ = 0;

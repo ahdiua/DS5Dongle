@@ -16,6 +16,7 @@
 #include "resample.h"
 #include "tusb.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include "opus.h"
@@ -25,6 +26,7 @@
 #include "pico/util/queue.h"
 #include "config.h"
 #include "usb_mode.h"
+#include "usb.h"
 #include "elastic.h"
 #include "pico/time.h"
 
@@ -51,7 +53,27 @@ static WDL_Resampler resampler;
 extern uint8_t reportSeqCounter;
 extern uint8_t packetCounter;
 static bool plug_headset = false;
-static bool mic_active = false; // host has opened the mic IN interface (alt != 0)
+static std::atomic<bool> mic_active{false}; // host has opened the mic IN interface (alt != 0)
+#if !DISABLE_SPEAKER_PROC
+static std::atomic<bool> speaker_available{false};
+#endif
+static bool audio_initialized = false;
+static bool mic_clock_running = false;
+static uint audio_buf_pos = 0;
+static int haptic_buf_pos = 0;
+#if !DISABLE_SPEAKER_PROC
+// Core 0 owns the request counter, core 1 acknowledges after dropping any
+// in-flight codec results. No waits in the USB or Bluetooth callbacks.
+static std::atomic<uint32_t> audio_session{0}, codec_session{0};
+#endif
+
+static inline bool codec_ready() {
+#if !DISABLE_SPEAKER_PROC
+    return codec_session.load(std::memory_order_acquire) == audio_session.load(std::memory_order_relaxed);
+#else
+    return true;
+#endif
+}
 alignas(8) static uint32_t audio_core1_stack[7000];
 queue_t audio_fifo; // raw pcm data
 queue_t mic_fifo;
@@ -221,9 +243,67 @@ static void __not_in_flash_func(audio_send_haptics_only)(const uint8_t *haptics,
     bt_write(pkt, sizeof(pkt));
 }
 
+// Silence gates. A game holds its audio stream open the whole time it runs, and
+// while the host plays into it the controller would get an audio report every
+// ~21 ms whether or not there is anything in it. Each one takes the radio link
+// away from the controller's input reports.
+//  - Nothing on any channel for AUDIO_HANGOVER_US: no reports at all.
+//  - Nothing on the speaker channels for SPEAKER_HANGOVER_US: the 142-byte
+//    haptics-only report instead of the 547-byte one carrying Opus silence.
+//    The hangover is longer so pauses in a sound don't switch the report type
+//    back and forth.
+// Both end with the first sample that isn't silent (audio_loop).
+#define AUDIO_HANGOVER_US 300000
+#define SPEAKER_HANGOVER_US 2000000
+#define SILENCE_LEVEL 2
+static uint64_t audio_active_until_us = 0;
+static uint64_t speaker_active_until_us = 0;
+
+void audio_reset_session() {
+    if (!audio_initialized) return;
+    mic_clock_running = false;
+    audio_buf_pos = 0;
+    haptic_buf_pos = 0;
+    audio_active_until_us = speaker_active_until_us = 0;
+    resampler.Reset();
+    mic_elastic_reset();
+    while (queue_try_remove(&haptics_fifo, nullptr)) {}
+    while (queue_try_remove(&mic_fifo, nullptr)) {}
+#if !DISABLE_SPEAKER_PROC
+    while (queue_try_remove(&audio_fifo, nullptr)) {}
+    const auto next = audio_session.load(std::memory_order_relaxed) + 1;
+    audio_session.store(next, std::memory_order_release);
+#endif
+}
+
+static inline bool speaker_wanted(const Config_body &cfg) {
+#if !DISABLE_SPEAKER_PROC
+    return cfg.speaker_select != 3 && time_us_64() <= speaker_active_until_us &&
+           speaker_available.load(std::memory_order_relaxed);
+#else
+    (void)cfg;
+    return false;
+#endif
+}
+
 void __not_in_flash_func(audio_bt_task)() {
     const Config_body &cfg = get_config();
-    const bool speaker_enabled = cfg.speaker_select != 3;
+    if (time_us_64() > audio_active_until_us) {
+        while (queue_try_remove(&haptics_fifo, NULL)) {
+        }
+#if !DISABLE_SPEAKER_PROC
+        while (queue_try_remove(&audio_spk_fifo, NULL)) {
+        }
+#endif
+        return;
+    }
+    const bool speaker_enabled = speaker_wanted(cfg);
+#if !DISABLE_SPEAKER_PROC
+    if (!speaker_enabled) {
+        while (queue_try_remove(&audio_spk_fifo, NULL)) {
+        }
+    }
+#endif
     // packet_mode: 0 = 双包（0x39，一包两帧），1 = 单包（0x36，一包一帧）。
     // 扬声器禁用时同样遵守单双包模式，只是报文换成 0x32 纯 haptics 报文。
     const uint8_t frames = cfg.packet_mode == 1 ? 1 : 2;
@@ -271,11 +351,10 @@ void __not_in_flash_func(audio_bt_task)() {
 }
 
 void __not_in_flash_func(audio_loop)() {
-    if (usb_xinput_mode()) return;
+    if (usb_xinput_mode() || usb_keyboard_only || usb_reconfiguring || !tud_ready() || !codec_ready()) return;
 
     const Config_body &cfg = get_config();
     const bool mic_enabled = mic_active && cfg.mic_select != 3;
-    const bool speaker_enabled = cfg.speaker_select != 3;
 
     // Mic: one 1 ms slice per millisecond of the dongle clock, which the
     // controller's mic follows. Refilling the IN FIFO whenever it has room
@@ -284,7 +363,6 @@ void __not_in_flash_func(audio_loop)() {
     // so about 20 ms of silence would go in every second. A slice is still
     // sent while the elastic buffer refills (silence then), which keeps the
     // stream alive for hosts such as macOS CoreAudio.
-    static bool mic_clock_running = false;
     static uint64_t mic_t0_us = 0;
     static uint64_t mic_slices = 0;
     if (mic_enabled) {
@@ -338,9 +416,22 @@ void __not_in_flash_func(audio_loop)() {
     if (frames == 0) {
         return;
     }
+    for (int i = 0; i < frames; i++) {
+        const int16_t *s = raw + i * INPUT_CHANNELS;
+        const bool spk = s[0] > SILENCE_LEVEL || s[0] < -SILENCE_LEVEL || s[1] > SILENCE_LEVEL || s[1] < -SILENCE_LEVEL;
+        const bool hap = s[2] > SILENCE_LEVEL || s[2] < -SILENCE_LEVEL || s[3] > SILENCE_LEVEL || s[3] < -SILENCE_LEVEL;
+        if (spk || hap) {
+            const uint64_t now = time_us_64();
+            audio_active_until_us = now + AUDIO_HANGOVER_US;
+            if (spk) {
+                speaker_active_until_us = now + SPEAKER_HANGOVER_US;
+                break;
+            }
+        }
+    }
+    const bool speaker_enabled = speaker_wanted(cfg);
 
     static float audio_buf[512 * 2];
-    static uint audio_buf_pos = 0;
     WDL_ResampleSample *in_buf;
     int nframes = resampler.ResamplePrepare(frames, OUTPUT_CHANNELS, &in_buf);
 
@@ -381,12 +472,13 @@ void __not_in_flash_func(audio_loop)() {
     const int out_frames = resampler.ResampleOut(out_buf, nframes, nframes / 4, OUTPUT_CHANNELS);
 
     static int8_t haptic_buf[SAMPLE_SIZE];
-    static int haptic_buf_pos = 0;
 
     // 4. 转换为int8并缓冲，满64字节即组包发送
     for (int i = 0; i < out_frames; i++) {
-        int val_l = static_cast<int>(out_buf[i * 2] * 127.0f * haptics_gain);
-        int val_r = static_cast<int>(out_buf[i * 2 + 1] * 127.0f * haptics_gain);
+        // Round to the nearest signed code instead of erasing weak effects
+        // by truncating toward zero. On RP2350 this maps to VCVTA.S32.F32.
+        const int val_l = static_cast<int>(std::lround(out_buf[i * 2] * 127.0f * haptics_gain));
+        const int val_r = static_cast<int>(std::lround(out_buf[i * 2 + 1] * 127.0f * haptics_gain));
         haptic_buf[haptic_buf_pos++] = static_cast<int8_t>(clamp(val_l, -128, 127));
         haptic_buf[haptic_buf_pos++] = static_cast<int8_t>(clamp(val_r, -128, 127));
 
@@ -441,6 +533,7 @@ void audio_init() {
 #endif
     multicore_launch_core1_with_stack(core1_entry, audio_core1_stack, sizeof(audio_core1_stack));
 #endif
+    audio_initialized = true;
 }
 
 static OpusEncoder *encoder;
@@ -455,7 +548,7 @@ static void __not_in_flash_func(speaker_proc)() {
     if (!queue_try_remove(&audio_fifo, &audio_element)) {
         return;
     }
-    if (get_config().speaker_select == 3) {
+    if (!encoder || get_config().speaker_select == 3) {
         return;
     }
     // 将 512 frames 重采样成 480 frames 以解决噪音问题。感谢 @Junhoo
@@ -465,7 +558,10 @@ static void __not_in_flash_func(speaker_proc)() {
         in_buf[i] = audio_element.data[i];
     }
     static WDL_ResampleSample out_buf[480 * 2];
-    resampler_audio.ResampleOut(out_buf, nframes, 480, 2);
+    const int produced = resampler_audio.ResampleOut(out_buf, nframes, 480, 2);
+    // After Reset the sinc filter needs to prime. Do not encode the previous
+    // stream's tail when the first output block is shorter than 480 frames.
+    if (produced < 480) std::fill(out_buf + 2 * produced, out_buf + 2 * 480, 0.0f);
 
     static uint8_t out[SPEAKER_OPUS_SIZE];
     const int encoded_len = opus_encode_float(encoder, out_buf, 480, out, sizeof(out));
@@ -496,7 +592,7 @@ static void __not_in_flash_func(mic_proc)() {
     if (!queue_try_remove(&mic_fifo, &mic_packet)) {
         return;
     }
-    if (!mic_active || get_config().mic_select == 3) {
+    if (!decoder || !mic_active || get_config().mic_select == 3) {
         return;
     }
     static mic_decode_element decode_element{};
@@ -532,24 +628,39 @@ void __not_in_flash_func(core1_entry)() {
 
     int error = 0;
     encoder = opus_encoder_create(48000, 2,OPUS_APPLICATION_RESTRICTED_CELT, &error);
-    if (error != 0) {
-        printf("[Audio] OpusEncoder create failed\n");
-        return;
+    if (!encoder) {
+        // Keep acknowledging session resets so haptics can still run.
+        printf("[Audio] OpusEncoder create failed, disabling speaker\n");
+    } else {
+        opus_encoder_ctl(encoder,OPUS_SET_EXPERT_FRAME_DURATION(OPUS_FRAMESIZE_10_MS));
+        opus_encoder_ctl(encoder,OPUS_SET_BITRATE(200 * 8 * 100));
+        opus_encoder_ctl(encoder,OPUS_SET_VBR(false));
+        opus_encoder_ctl(encoder,OPUS_SET_COMPLEXITY(0)); // max 4
+        resampler_audio.SetMode(false, 0, true, 12, 15);
+        resampler_audio.SetRates(51200, 48000);
+        resampler_audio.SetFeedMode(true);
+        resampler_audio.Prealloc(2, 512, 480);
+#if !DISABLE_SPEAKER_PROC
+        speaker_available.store(true, std::memory_order_relaxed);
+#endif
     }
-    opus_encoder_ctl(encoder,OPUS_SET_EXPERT_FRAME_DURATION(OPUS_FRAMESIZE_10_MS));
-    opus_encoder_ctl(encoder,OPUS_SET_BITRATE(200 * 8 * 100));
-    opus_encoder_ctl(encoder,OPUS_SET_VBR(false));
-    opus_encoder_ctl(encoder,OPUS_SET_COMPLEXITY(0)); // max 4
-    resampler_audio.SetMode(false, 0, true, 12, 15);
-    resampler_audio.SetRates(51200, 48000);
-    resampler_audio.SetFeedMode(true);
-    resampler_audio.Prealloc(2, 512, 480);
     decoder = opus_decoder_create(48000, MIC_CHANNELS, &error);
     if (error != 0) {
         printf("[Audio] OpusDecoder create failed\n");
     }
 
     while (true) {
+#if !DISABLE_SPEAKER_PROC
+        const auto requested = audio_session.load(std::memory_order_acquire);
+        if (requested != codec_session.load(std::memory_order_relaxed)) {
+            while (queue_try_remove(&audio_spk_fifo, nullptr)) {}
+            while (queue_try_remove(&mic_decode_fifo, nullptr)) {}
+            resampler_audio.Reset();
+            if (encoder) opus_encoder_ctl(encoder, OPUS_RESET_STATE);
+            if (decoder) opus_decoder_ctl(decoder, OPUS_RESET_STATE);
+            codec_session.store(requested, std::memory_order_release);
+        }
+#endif
         bool work_done = false;
         
         // Only enter processing if data is actually waiting.
@@ -576,7 +687,7 @@ void __not_in_flash_func(core1_entry)() {
 // In RAM (consistent with the BT-receive path) and validates len so a short
 // or malformed report can't over-read past the packet buffer.
 void __not_in_flash_func(mic_add_queue)(uint8_t *data, uint16_t len) {
-    if (!mic_active || get_config().mic_select == 3) return;
+    if (!mic_active || !codec_ready() || get_config().mic_select == 3) return;
     if (len < MIC_OPUS_SIZE) return;
     static mic_element mic_packet{};
     memcpy(mic_packet.data, data, MIC_OPUS_SIZE);

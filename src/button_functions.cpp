@@ -36,6 +36,14 @@ static uint32_t button_last_check_ms = 0;
 static int mode_flash_toggles_remaining = 0;
 static bool mode_flash_led_state = false;
 static uint32_t mode_flash_last_toggle_ms = 0;
+static bool status_led = false;
+
+void button_set_status_led(bool on) {
+    status_led = on;
+    if (!mode_flash_toggles_remaining) {
+        cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, on);
+    }
+}
 
 // Read BOOTSEL by briefly floating the QSPI CSn line. Must run with both cores
 // in a known-safe state - if core 1 does an XIP read while CSn is floating it
@@ -50,7 +58,10 @@ static void __no_inline_not_in_flash_func(button_read_cb)(void *param) {
                     GPIO_OVERRIDE_LOW << IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_LSB,
                     IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_BITS);
 
-    for (volatile int i = 0; i < 1000; ++i);
+    volatile int count = 0;
+    while (count < 1000) {
+        count = count + 1;
+    }
 
 #if PICO_RP2350
     *out = !(sio_hw->gpio_hi_in & SIO_GPIO_HI_IN_QSPI_CSN_BITS);
@@ -76,14 +87,15 @@ static bool button_read_bootsel() {
 // Act on a completed click sequence once the inter-click window closes.
 static void button_dispatch(int clicks) {
     if (clicks <= 1) {
-        usb_gamepad_toggle_mode();
-        const int pulses = usb_xinput_mode() ? 2 : 1;
-        mode_flash_toggles_remaining = pulses * 2;
+        if (!usb_gamepad_toggle_mode()) return;
+        const int pulses = usb_xinput_selected() ? 2 : 1;
+        // Leave a dark gap after the last pulse before restoring steady-on.
+        mode_flash_toggles_remaining = pulses * 2 + 1;
         mode_flash_led_state = false;
         mode_flash_last_toggle_ms = to_ms_since_boot(get_absolute_time());
         cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
         printf("[BTN] BOOTSEL click - %s mode\n",
-               usb_xinput_mode() ? "XInput" : "DualSense");
+               usb_xinput_selected() ? "XInput" : "DualSense");
     } else if (clicks == 2) {
         bt_bootsel_click_action(); // double click -> pair / switch controller
     } else if (clicks == 3) {
@@ -169,8 +181,10 @@ void button_feedback_tick() {
     const uint32_t now = to_ms_since_boot(get_absolute_time());
     if (now - mode_flash_last_toggle_ms >= 150) {
         mode_flash_last_toggle_ms = now;
-        mode_flash_led_state = !mode_flash_led_state;
         mode_flash_toggles_remaining--;
+        const bool next = mode_flash_toggles_remaining ? !mode_flash_led_state : status_led;
+        if (next == mode_flash_led_state) return;
+        mode_flash_led_state = next;
         // The Pico W LED is attached to the CYW43. Only touch the shared
         // wireless-chip bus when the visible state actually changes.
         cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, mode_flash_led_state);

@@ -30,6 +30,7 @@
 #include "usb_descriptors.h"
 #include "usb.h"
 #include "xinput_descriptors.h"
+#include "touchpad_mouse.h"
 
 #ifndef ENABLE_SERIAL
 #define ENABLE_SERIAL 0
@@ -42,8 +43,16 @@ bool ds_mode() {
     return get_config().controller_mode == 0;
 }
 
+// The host continues polling the configured endpoint until re-enumeration.
+// A settings write must not switch the pacer to a different period mid-session.
+static uint8_t enumerated_polling_mode = 1;
+
+uint8_t active_polling_mode() {
+    return enumerated_polling_mode;
+}
+
 uint8_t polling_interval() {
-    switch (get_config().polling_rate_mode) {
+    switch (active_polling_mode()) {
         case 0:
             return 0x04;
         case 1:
@@ -165,6 +174,10 @@ uint8_t const *tud_descriptor_device_cb(void) {
 // Shared keyboard interface; only the interface number varies between modes.
 #define WAKE_KEYBOARD_DESCRIPTOR(itf) \
     TUD_HID_DESCRIPTOR(itf, 0, HID_ITF_PROTOCOL_KEYBOARD, 45, 0x87, 8, 10)
+// Consumer Control part of desc_hid_report_consumer, without the mouse.
+constexpr uint16_t CONSUMER_REPORT_DESC_LEN = 25;
+// Touchpad mouse collection appended after it (Report ID 3).
+constexpr uint16_t MOUSE_REPORT_DESC_LEN = 63;
 #endif
 
 uint8_t descriptor_configuration[] = {
@@ -462,15 +475,15 @@ uint8_t descriptor_configuration[] = {
     0x00, // bCountryCode
     0x01, // bNumDescriptors
     0x22, // bDescriptorType: Report
-    0x19, 0x00, // wDescriptorLength: 25 (sizeof desc_hid_report_consumer)
+    0x19, 0x00, // wDescriptorLength: 25, or 88 with the touchpad mouse (patched at runtime)
 
     // Endpoint Descriptor (HID IN: EP8)
     0x07, // bLength
     0x05, // bDescriptorType (ENDPOINT)
     0x88, // bEndpointAddress: IN EP8
     0x03, // bmAttributes: Interrupt
-    0x08, 0x00, // wMaxPacketSize: 8 (2-byte usage, padded)
-    0x0A, // bInterval: 10ms
+    0x08, 0x00, // wMaxPacketSize: 8 (2-byte usage, padded; mouse report is 6 bytes)
+    0x0A, // bInterval: 10ms, or 1ms with the touchpad mouse (patched at runtime)
 #endif
 };
 
@@ -526,6 +539,9 @@ static_assert(sizeof(descriptor_configuration) == CONFIG_DESC_LEN_TOTAL);
 // Application return pointer to descriptor
 // Descriptor contents must exist long enough for transfer to complete
 uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
+    if (!tud_mounted() || usb_reconfiguring) {
+        enumerated_polling_mode = get_config().polling_rate_mode;
+    }
     (void) index; // for multiple configurations
 #ifdef ENABLE_WAKE_HID
     if (usb_keyboard_only) {
@@ -546,10 +562,12 @@ uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
 #ifdef ENABLE_WAKE_HID
     // Advertise REMOTE_WAKEUP only when wake is on. Include the keyboard interface when
     // wake or keyboard shortcuts are on; include the consumer interface only when keyboard
-    // shortcuts are on (wake alone only needs the boot keyboard, and sleep_on_dock uses
-    // descriptor_keyboard_sleep transiently so System Control is never exposed while gaming).
+    // shortcuts or the touchpad mouse are on (wake alone only needs the boot keyboard, and
+    // sleep_on_dock uses descriptor_keyboard_sleep transiently so System Control is never
+    // exposed while gaming).
     const bool wake = get_config().enable_wake;
-    const bool consumer = get_config().enable_keyboard;
+    const bool mouse = get_config().touchpad_mouse != TouchpadMouseOff;
+    const bool consumer = get_config().enable_keyboard || mouse;
     const bool kbd = wake || consumer;
     descriptor_configuration[7] = wake ? 0xE0 : 0xC0; // bmAttributes (REMOTE_WAKEUP bit)
     uint16_t total = CONFIG_DESC_LEN_TOTAL;
@@ -564,6 +582,15 @@ uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
     descriptor_configuration[2] = (uint8_t) (total & 0xFF); // wTotalLength lo
     descriptor_configuration[3] = (uint8_t) (total >> 8);   // wTotalLength hi
     descriptor_configuration[4] = num_itf;                  // bNumInterfaces
+    // The consumer interface is the last block: HID class descriptor, then its
+    // 7-byte endpoint. The mouse collection sits at the end of the consumer report
+    // descriptor, so leaving it out is just the shorter length. A mouse also wants
+    // a faster poll than media keys. With the mouse off these bytes are unchanged.
+    constexpr auto consumer_ep = CONFIG_DESC_LEN_TOTAL - 7;
+    const uint16_t report_len = mouse ? CONSUMER_REPORT_DESC_LEN + MOUSE_REPORT_DESC_LEN : CONSUMER_REPORT_DESC_LEN;
+    descriptor_configuration[consumer_ep - 2] = (uint8_t) (report_len & 0xFF); // wDescriptorLength lo
+    descriptor_configuration[consumer_ep - 1] = (uint8_t) (report_len >> 8);   // wDescriptorLength hi
+    descriptor_configuration[consumer_ep + 6] = mouse ? 0x01 : 0x0A;           // bInterval
 #endif
     return descriptor_configuration;
 }
@@ -1018,9 +1045,45 @@ uint8_t const desc_hid_report_consumer[] = {
     0x75, 0x10,       //   Report Size (16)
     0x95, 0x01,       //   Report Count (1)
     0x81, 0x00,       //   Input (Data,Array,Abs)
+    0xC0,             // End Collection
+
+    // Report ID 3: touchpad mouse (buttons, X, Y, wheel, AC Pan). Must stay last:
+    // the configuration descriptor drops it by reporting the shorter length.
+    0x05, 0x01,       // Usage Page (Generic Desktop)
+    0x09, 0x02,       // Usage (Mouse)
+    0xA1, 0x01,       // Collection (Application)
+    0x85, TOUCHPAD_MOUSE_REPORT_ID, //   Report ID (3)
+    0x09, 0x01,       //   Usage (Pointer)
+    0xA1, 0x00,       //   Collection (Physical)
+    0x05, 0x09,       //     Usage Page (Button)
+    0x19, 0x01,       //     Usage Minimum (1)
+    0x29, 0x03,       //     Usage Maximum (3)
+    0x15, 0x00,       //     Logical Minimum (0)
+    0x25, 0x01,       //     Logical Maximum (1)
+    0x95, 0x03,       //     Report Count (3)
+    0x75, 0x01,       //     Report Size (1)
+    0x81, 0x02,       //     Input (Data,Var,Abs) -- buttons
+    0x95, 0x01,       //     Report Count (1)
+    0x75, 0x05,       //     Report Size (5)
+    0x81, 0x01,       //     Input (Const) -- padding
+    0x05, 0x01,       //     Usage Page (Generic Desktop)
+    0x09, 0x30,       //     Usage (X)
+    0x09, 0x31,       //     Usage (Y)
+    0x09, 0x38,       //     Usage (Wheel)
+    0x15, 0x81,       //     Logical Minimum (-127)
+    0x25, 0x7F,       //     Logical Maximum (127)
+    0x75, 0x08,       //     Report Size (8)
+    0x95, 0x03,       //     Report Count (3)
+    0x81, 0x06,       //     Input (Data,Var,Rel) -- X, Y, wheel
+    0x05, 0x0C,       //     Usage Page (Consumer)
+    0x0A, 0x38, 0x02, //     Usage (AC Pan)
+    0x95, 0x01,       //     Report Count (1)
+    0x81, 0x06,       //     Input (Data,Var,Rel) -- horizontal scroll
+    0xC0,             //   End Collection
     0xC0              // End Collection
 };
-static_assert(sizeof(desc_hid_report_consumer) == 25, "consumer report descriptor length must match wDescriptorLength in config descriptor");
+static_assert(CONSUMER_REPORT_DESC_LEN == 25, "consumer report descriptor length must match wDescriptorLength in config descriptor");
+static_assert(sizeof(desc_hid_report_consumer) == CONSUMER_REPORT_DESC_LEN + MOUSE_REPORT_DESC_LEN, "mouse collection length must match MOUSE_REPORT_DESC_LEN");
 
 // 31-byte System Control report descriptor (Report ID 2: Power Down / Sleep / Wake Up).
 // Exposed only transiently in descriptor_keyboard_sleep when sleep_on_dock triggers.
@@ -1105,6 +1168,7 @@ uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
             break;
 
         case STRID_SERIAL:
+            if (usb_xinput_mode() && !get_config().enable_usb_sn) return nullptr;
             chr_count = board_usb_get_serial(_desc_str + 1, 32) + 1;
             _desc_str[chr_count] = '2'; // refresh windows cache (bumped for 2-ch mic)
             break;
@@ -1176,7 +1240,7 @@ uint8_t const desc_bos[] = {
 uint8_t const *tud_descriptor_bos_cb(void) {
     // BOS carries the MS OS 2.0 selective-suspend opt-in, only meaningful for wake.
     // When wake is off the device is USB 2.0 and the host won't ask -- guard anyway.
-    if (!get_config().enable_wake) return nullptr;
+    if (usb_xinput_mode() || !get_config().enable_wake) return nullptr;
     return desc_bos;
 }
 
@@ -1221,7 +1285,7 @@ TU_VERIFY_STATIC(sizeof(desc_ms_os_20) == MS_OS_20_DESC_LEN, "MS OS 2.0 descript
 // platform capability, then issues this vendor request to fetch the
 // descriptor set itself.
 bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *request) {
-    if (!get_config().enable_wake) return false;
+    if (usb_xinput_mode() || !get_config().enable_wake) return false;
     if (stage != CONTROL_STAGE_SETUP) return true;
     if (request->bmRequestType_bit.type != TUSB_REQ_TYPE_VENDOR) return false;
     if (request->bRequest == MS_OS_20_VENDOR_CODE && request->wIndex == 7) {

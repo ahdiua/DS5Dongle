@@ -30,7 +30,6 @@ void USB_IN_PACER_RAM UsbInPacer::configure(Policy policy, uint32_t interval_us,
 void USB_IN_PACER_RAM UsbInPacer::reset() {
     phase_valid_ = false;
     pending_ = false;
-    armed_ = false;
     scheduled_ = false;
     hits_ = 0;
 }
@@ -49,34 +48,36 @@ uint64_t USB_IN_PACER_RAM UsbInPacer::next_poll_after(uint64_t now_us) const {
 }
 
 bool USB_IN_PACER_RAM UsbInPacer::want_arm(uint64_t now_us, bool fresh) {
-    if (!fresh && !send_duplicates_) return false;
+    if (!fresh && !send_duplicates_) {
+        pending_ = false;
+        return false;
+    }
+    if (policy_ == Policy::Immediate) return true;
     if (!pending_) {
+        if (!phase_usable(now_us)) return true;
         pending_ = true;
         pending_since_us_ = now_us;
+        // Pick a poll once. Recomputing it on every pass can skip the entire
+        // window over and over when the loop runs in phase with USB.
+        target_poll_us_ = next_poll_after(now_us);
     }
-    // Immediate always arms; just-in-time arms immediately until it has seen
-    // a completion to learn the poll phase from.
-    if (policy_ == Policy::Immediate || !phase_usable(now_us)) return true;
-    return now_us + margin_us_ >= next_poll_after(now_us);
+    return now_us + margin_us_ >= target_poll_us_;
 }
 
 void USB_IN_PACER_RAM UsbInPacer::on_armed(uint64_t now_us) {
     ++arms_;
-    armed_ = true;
-    scheduled_ = false;
-    if (policy_ == Policy::JustInTime && phase_usable(now_us)) {
-        armed_for_us_ = next_poll_after(now_us);
-        // Only arms whose data was already waiting when the window opened say
-        // anything about the margin. Data that shows up inside the window is
-        // armed at once and may legitimately be too late for that poll.
-        scheduled_ = pending_since_us_ + margin_us_ <= armed_for_us_;
-        if (scheduled_) ++scheduled_arms_;
-    }
+    // Keep the original target even after a missed window or a failed submit.
+    // Data first arriving inside the window cannot tell us about the margin.
+    scheduled_ = pending_ && phase_usable(now_us) &&
+                 pending_since_us_ + margin_us_ <= target_poll_us_;
+    if (scheduled_) ++scheduled_arms_;
     pending_ = false;
 }
 
 void USB_IN_PACER_RAM UsbInPacer::on_complete(uint64_t now_us) {
-    if (!phase_valid_ || now_us - last_poll_us_ > kPhaseStaleUs) {
+    // Real-time mode does not need a phase estimate or a division per report.
+    if (policy_ == Policy::Immediate) return;
+    if (!phase_usable(now_us)) {
         last_poll_us_ = now_us;
         phase_valid_ = true;
     } else {
@@ -87,17 +88,18 @@ void USB_IN_PACER_RAM UsbInPacer::on_complete(uint64_t now_us) {
             // was late (or the host polls faster than advertised). Re-sync.
             last_poll_us_ = now_us;
         } else {
-            // The poll happened at or before this observation. Keep the
-            // earlier of the observation and the prediction; the leak lets the
-            // estimate follow a host clock that runs slightly slower.
-            const uint64_t predicted =
-                last_poll_us_ + static_cast<uint64_t>(polls) * interval_us_ + kLeakUs;
+            // The poll happened at or before this observation. Allow the
+            // prediction to drift with elapsed time, including skipped polls.
+            // A fixed 1 us per completion falls behind at 250 Hz and +500 ppm.
+            const uint32_t elapsed = polls * interval_us_;
+            const uint32_t drift = (elapsed + kDriftStepUs - 1) / kDriftStepUs;
+            const uint64_t predicted = last_poll_us_ + elapsed + drift;
             last_poll_us_ = now_us < predicted ? now_us : predicted;
         }
     }
 
-    if (armed_ && scheduled_) {
-        if (last_poll_us_ > armed_for_us_ + interval_us_ / 2) {
+    if (scheduled_) {
+        if (last_poll_us_ > target_poll_us_ + interval_us_ / 2) {
             // Taken one poll later than targeted: arm earlier from now on.
             ++misses_;
             hits_ = 0;
@@ -110,7 +112,6 @@ void USB_IN_PACER_RAM UsbInPacer::on_complete(uint64_t now_us) {
                              : kMinMarginUs;
         }
     }
-    armed_ = false;
     scheduled_ = false;
 }
 
