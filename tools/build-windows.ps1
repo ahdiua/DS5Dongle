@@ -16,15 +16,18 @@
 .PARAMETER Variant
     standard (default) - normal firmware.
     debug              - adds -DENABLE_SERIAL=ON -DENABLE_VERBOSE=ON.
-    wake               - adds -DENABLE_WAKE_HID=ON (Wake-on-PS build).
+    wake               - legacy alias for standard (wake is runtime configurable).
+
+.PARAMETER FirmwareVersion
+    The default dev build enables the host reboot-to-BOOTSEL command. Supply a
+    version such as the release tag to disable that command for distribution.
 
 .PARAMETER Clean
     Delete the variant's build directory before configuring.
 
 .PARAMETER Repo
     When run standalone (the script is not inside a checkout), the project
-    git URL to clone. Defaults to the upstream project. Override to build a
-    fork.
+    Git URL to clone. Defaults to this fork.
 
 .PARAMETER Ref
     Branch, tag or commit to build when cloned standalone. Empty = the
@@ -50,9 +53,11 @@ param(
     [switch]$Clean,
     # Project to build when this script is run standalone (not from inside a
     # checkout). Override to build a fork.
-    [string]$Repo = 'https://github.com/awalol/DS5Dongle.git',
+    [string]$Repo = 'https://github.com/ahdiua/DS5Dongle.git',
     # Branch/tag/SHA to build when cloned standalone. Empty = default branch.
-    [string]$Ref = ''
+    [string]$Ref = '',
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._+-]*$')]
+    [string]$FirmwareVersion = 'dev'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -68,7 +73,7 @@ $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = $Utf8NoBom
 
 # Bump on every change so a stale download is obvious in the banner.
-$SCRIPT_REV   = '2026-10-17.1'
+$SCRIPT_REV   = '2026-12-26.1'
 
 # --- Pinned versions: keep in sync with .github/workflows/build-firmware.yml ---
 $PICO_SDK_REF = '2.3.1'
@@ -353,17 +358,31 @@ function Resolve-RepoRoot {
     # Standalone: clone (or refresh) the project under $ToolsHome.
     if (Test-Path (Join-Path $ClonePath '.git')) {
         Info "Refreshing existing clone: $ClonePath"
-        Invoke-GitQuiet -C $ClonePath remote set-url origin $Repo
+        $existing = & git -C $ClonePath remote get-url origin
+        if ($LASTEXITCODE -ne 0 -or $existing -ne $Repo) {
+            Die "The standalone clone uses a different remote. Use -Repo with its URL, or build inside a separate checkout."
+        }
+        $local = @(& git -C $ClonePath status --porcelain)
+        if ($LASTEXITCODE -ne 0 -or $local.Count) {
+            Die "Cannot safely refresh $ClonePath. Back up local changes or build from inside the checkout."
+        }
         Invoke-GitQuiet -C $ClonePath fetch --tags --prune origin
+        if ($GitExit -ne 0) { Die 'Could not refresh the standalone clone.' }
         if ($Ref) {
             $target = $Ref
         } else {
             $head = (& git -C $ClonePath symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>$null)
             $target = if ($head) { ($head | Select-Object -Last 1).ToString().Split('/')[-1] } else { 'master' }
         }
-        Invoke-GitQuiet -C $ClonePath checkout --force $target
-        Invoke-GitQuiet -C $ClonePath submodule update --init --recursive
-        Invoke-GitQuiet -C $ClonePath pull --ff-only
+        Invoke-GitQuiet -C $ClonePath checkout $target
+        if ($GitExit -ne 0) { Die "Could not check out $target." }
+        # Detached tags have no branch to pull. Submodules are initialized
+        # against the final commit by the common build path below.
+        & git -C $ClonePath symbolic-ref -q HEAD | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Invoke-GitQuiet -C $ClonePath pull --ff-only
+            if ($GitExit -ne 0) { Die "Could not fast-forward $target." }
+        }
     } else {
         Info "Cloning $Repo into $ClonePath ..."
         if ($Ref) {
@@ -371,7 +390,7 @@ function Resolve-RepoRoot {
         } else {
             Invoke-GitQuiet clone --recurse-submodules $Repo $ClonePath
         }
-        if (-not (Test-Path (Join-Path $ClonePath '.git'))) { Die "Failed to clone $Repo" }
+        if ($GitExit -ne 0 -or -not (Test-Path (Join-Path $ClonePath '.git'))) { Die "Failed to clone $Repo" }
     }
     if (-not (Test-Ds5Checkout $ClonePath)) { Die "Clone at $ClonePath is not a DS5Dongle project." }
     $script:RepoRoot = $ClonePath
@@ -502,12 +521,13 @@ if ($Clean -and (Test-Path $buildDir)) {
 $cmakeArgs = @(
     '-S', $RepoRoot, '-B', $buildDir, '-G', 'Ninja',
     '-DCMAKE_BUILD_TYPE=Release',
+    "-DVERSION=$FirmwareVersion",
     "-DPICO_SDK_PATH=$SdkPath",
     "-DPython3_EXECUTABLE=$($PythonExe -replace '\\','/')"
 )
 switch ($Variant) {
     'debug' { $cmakeArgs += @('-DENABLE_SERIAL=ON', '-DENABLE_VERBOSE=ON') }
-    'wake'  { $cmakeArgs += @('-DENABLE_WAKE_HID=ON') }
+    'wake'  { Info 'Wake support is built into the standard firmware.' }
 }
 
 Info "Configuring: cmake $($cmakeArgs -join ' ')"

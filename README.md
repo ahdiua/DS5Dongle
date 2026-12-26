@@ -113,18 +113,33 @@ the touchpad anywhere maps to the Xbox Back/View button. Touch position data,
 motion sensors, controller audio, adaptive triggers, and the web configuration
 interface are not exposed while this mode is active.
 
-The XInput input endpoint follows the saved polling-rate setting (250 Hz,
-500 Hz, 1000 Hz, or real-time) and only sends fresh input: real-time arms a
-report as soon as it arrives, while the fixed rates arm the newest state just
-before the host's next poll. Pick real-time for the lowest latency. Configure it
-in native DualSense mode before switching to XInput because the web
-configuration interface is unavailable in XInput mode.
+For fighting games, start with the standard firmware. Select **real-time** in
+native mode and save to flash, then click BOOTSEL. With `hidapi` installed you
+can also run `python tools/config_tool.py set polling_rate_mode=3` in native
+mode. Both identities share this setting. It applies on USB reconnect or mode
+switch. The default is 500 Hz (mode 1).
+
+Fixed 250/500/1000 Hz (modes 0/1/2) arm the latest state just before the
+predicted poll and submit immediately if the window was missed. Real-time and
+fixed 1000 Hz both request 1 ms polling. Real-time submits on arrival when the
+endpoint is free. XInput treats each incoming Bluetooth frame as fresh, even
+if its mapped values repeat. When busy, real-time can retain one digital
+button reversal for up to 2 ms and then catches up on the next report.
+Several directional changes in one burst can still collapse into one.
+
+On Windows, move a stick continuously while running
+`python tools/xinput_timing.py --duration 20` to inspect state-change intervals
+and sampling gaps. These timings exclude rendering and display latency.
+See the [timing tests and limitations](docs/input-latency.md).
 
 The selection is deliberately temporary and lasts only for the current controller
 connection. Disconnecting the controller, switching controllers, rebooting, or
 power-cycling returns the dongle to native DualSense mode. Click BOOTSEL again to
 return immediately. XInput mode does not support Wake-on-PS or sleep-on-dock. This mode is for a
 Windows PC and does not make the adapter compatible with an Xbox console.
+Preselecting XInput without a controller leaves the wake keyboard available.
+During suspend, switching waits for resume. USB CDC debug builds keep the
+native identity and ignore the single-click gesture to preserve the console.
 
 ## Configuration
 
@@ -285,7 +300,8 @@ ARM GNU toolchain — via `winget`, falling back to portable downloads if
 `winget` is unavailable), clones the project (if not run from a checkout)
 plus the pinned Pico SDK + TinyUSB into `%USERPROFILE%\.ds5-build`, builds
 the firmware, and drops `ds5-bridge.uf2` next to the script and on your
-Desktop. It is safe to re-run; already-installed tools are skipped.
+Desktop. Already-installed tools are skipped. Use `-FirmwareVersion` with a
+non-`dev` version for distribution to disable the host reboot-to-BOOTSEL command.
 
 To remove this checkout's `build` directory and UF2 files generated next to
 the cleanup script, run:
@@ -298,9 +314,11 @@ Use `-Desktop` to additionally remove generated Desktop UF2 files,
 `-Dependencies` to additionally remove the builder-owned
 `%USERPROFILE%\.ds5-build` environment, or `-All` for both. Preview any cleanup
 with `-WhatIf`, for example `pwsh .\tools\clean-windows.ps1 -All -WhatIf`.
-The script refuses to remove a managed DS5Dongle clone with uncommitted files
-unless `-Force` is explicitly supplied. System tools installed by `winget` are
-left installed.
+Dependency cleanup stops if the managed DS5Dongle clone has changes, stashes,
+commits absent from the last fetched remote refs, or unverifiable history.
+Push or back up local work outside `.ds5-build` first, including any SDK edits.
+`-Force` discards the clone even if Git checks would fail. Path checks and
+`-WhatIf` still apply. System tools installed by `winget` are left installed.
 
 Build a fork or a specific ref with `-Repo <url>` / `-Ref <branch|tag>`.
 

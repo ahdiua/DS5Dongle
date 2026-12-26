@@ -64,6 +64,19 @@ env:
     ninja-build
 
 jobs:
+  host-tests:
+    name: Host regression tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.repo == '' && github.repository || inputs.repo }}
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s tests -v
+
   plan:
     name: Plan firmware matrix
     runs-on: ubuntu-latest
@@ -147,10 +160,10 @@ jobs:
 
   build:
     name: Build ${{ matrix.name }}
-    needs: plan
+    needs: [plan, host-tests]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -354,26 +367,7 @@ jobs:
             (cd other-boards && zip -9 -q "../release-assets/other board.zip" ./*.uf2)
           fi
 
-      - name: Ensure GitHub release exists
-        env:
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
-          UPLOAD_TAG: ${{ inputs.upload_tag }}
-        run: |
-          set -euo pipefail
-
-          if gh release view "$UPLOAD_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            echo "Release $UPLOAD_TAG already exists."
-          else
-            echo "Creating release $UPLOAD_TAG."
-            gh release create "$UPLOAD_TAG" \
-              --repo "$GH_REPO" \
-              --verify-tag \
-              --title "$UPLOAD_TAG" \
-              --generate-notes
-          fi
-
-      - name: Remove stale UF2 release assets
+      - name: Publish firmware assets
         env:
           ASSET_SUFFIX: ${{ inputs.asset_suffix }}
           GH_REPO: ${{ github.repository }}
@@ -382,22 +376,27 @@ jobs:
         run: |
           set -euo pipefail
 
+          if ! gh release view "$UPLOAD_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            # With files supplied, gh stages a draft, uploads the assets and
+            # publishes only when all uploads succeed.
+            gh release create "$UPLOAD_TAG" release-assets/* \
+              --repo "$GH_REPO" \
+              --verify-tag \
+              --title "$UPLOAD_TAG" \
+              --generate-notes
+            exit 0
+          fi
+
+          # Leave existing drafts private. Retire obsolete filenames only after
+          # the replacement bundle has uploaded successfully.
+          gh release upload "$UPLOAD_TAG" release-assets/* --repo "$GH_REPO" --clobber
           for name in \
             "ds5-bridge.uf2" \
             "ds5-bridge-debug${ASSET_SUFFIX}.uf2" \
             "ds5-bridge-picow${ASSET_SUFFIX}.uf2" \
             "ds5-bridge-waveshare${ASSET_SUFFIX}.uf2"
           do
+            if [ -f "release-assets/$name" ]; then continue; fi
             gh release delete-asset "$UPLOAD_TAG" "$name" \
               --repo "$GH_REPO" --yes 2>/dev/null || true
           done
-
-      - name: Attach packaged assets to release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Pin to the workflow's own repo: when inputs.repo is set we checked
-          # out a different repo, so the local git remote must not decide this.
-          gh release upload "${{ inputs.upload_tag }}" \
-            release-assets/* \
-            --repo "${{ github.repository }}" --clobber

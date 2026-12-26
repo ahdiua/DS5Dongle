@@ -562,6 +562,8 @@ def cmd_set(args):
     print("Updated:" + ("" if args.no_save else " (saved to flash)"))
     for name in updates:
         print(f"  {name} -> {fmt_value(name, new_cfg[name])}")
+    if "polling_rate_mode" in updates:
+        print("Reconnect USB or switch to XInput with BOOTSEL to apply the new polling mode.")
     # Firmware clamps invalid values; surface any that were adjusted.
     for name, want in updates.items():
         got = new_cfg[name]
